@@ -1,0 +1,1345 @@
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+-- ⚙️ SERVICIOS Y ESTADO CENTRAL (AUTO TYRANO)
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local TargetGui = pcall(function() return CoreGui end) and CoreGui or PlayerGui
+
+-- Limpieza de instancias y conexiones previas de sesión
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+env.AutoTyranoSession = (tonumber(env.AutoTyranoSession) or 0) + 1
+local CURRENT_SESSION = env.AutoTyranoSession
+
+local function IsSessionActive()
+	return env.AutoTyranoSession == CURRENT_SESSION
+end
+
+for _, container in ipairs({ TargetGui, PlayerGui }) do
+	for _, gui in ipairs(container:GetChildren()) do
+		if gui.Name == "AutoTyranoUI" or gui.Name == "EdsusitoPremiumUI" or gui.Name == "AzuesitoTweenGUI" then
+			pcall(function() gui:Destroy() end)
+		end
+	end
+end
+
+if typeof(env.AutoTyranoConnections) == "table" then
+	for _, conn in ipairs(env.AutoTyranoConnections) do
+		pcall(function()
+			if conn and conn.Connected then conn:Disconnect() end
+		end)
+	end
+end
+env.AutoTyranoConnections = {}
+
+local function TrackConn(conn)
+	table.insert(env.AutoTyranoConnections, conn)
+	return conn
+end
+
+local State = {
+	Running = false,
+	WeaponMode = "Sword", -- "Sword" | "Melee" (nunca fruta)
+	TweenSpeed = 250,
+	AttackHeight = 40,
+	MultiHitRadius = 200,
+	AutoV3 = false,
+	AutoV4 = false,
+	SpamSkillsEagleArena = true,
+	ShootGunTyrant = true,
+	SelectGunTyrant = "Skull Guitar",
+	TreeAttackHeight = 2,
+	TreeRange = 95,
+	WaitPosition = Vector3.new(-16257, 36, 1062),
+	-- Habilidades extra al romper los jarrones/arboles
+	UseMelee = false,
+	UseFruit = false,
+	MeleeKeys = { Z = false, X = false, C = false },
+	FruitKeys = { Z = false, X = false, C = false, V = false, F = false },
+	-- Webhook de Discord
+	WebhookUrl = "https://discord.com/api/webhooks/1582480750966604006/aLW4IPk8KuB0ByhySSH5dT838ZpYu48d3b4q60WiUDzX7Zt-_svF1XKsWczcYCWx82PG",
+}
+local SKILL_ORDER = { "Z", "X", "C", "V", "F" }
+
+local Character = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+local Humanoid = Character:WaitForChild("Humanoid", 10)
+local RootPart = Character:WaitForChild("HumanoidRootPart", 10)
+
+local CurrentTarget = nil
+local ActiveTween = nil
+local LastGoalPos = nil
+local TreeCursor = 1
+local LoopGen, LoopTick = 0, os.clock()      -- control del bucle principal (anti-atasco)
+local BadTargets = setmetatable({}, { __mode = "k" }) -- mobs que no se pudieron matar
+
+local EnemiesFolder = Workspace:WaitForChild("Enemies")
+local MapFolder = Workspace:WaitForChild("Map")
+local RemotesFolder = ReplicatedStorage:WaitForChild("Remotes")
+local CommF = RemotesFolder:WaitForChild("CommF_")
+local NetFolder = ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net")
+local RegisterAttack = NetFolder:WaitForChild("RE/RegisterAttack", 10)
+local RegisterHit = NetFolder:WaitForChild("RE/RegisterHit", 10)
+
+local TyrantList = {
+	["Serpent Hunter"] = true,
+	["Skull Slayer"] = true,
+	["Isle Champion"] = true,
+	["Sun-kissed Warrior"] = true,
+}
+
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+-- 🧭 MOTOR DE MOVIMIENTO (ESTILO AUTO DUNGEON)
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+local function ZeroVelocity()
+	if RootPart and RootPart.Parent then
+		pcall(function()
+			RootPart.AssemblyLinearVelocity = Vector3.zero
+			RootPart.AssemblyAngularVelocity = Vector3.zero
+		end)
+	end
+end
+
+local function CancelTween()
+	if ActiveTween then
+		pcall(function() ActiveTween:Cancel() end)
+		ActiveTween = nil
+	end
+	LastGoalPos = nil
+	ZeroVelocity()
+end
+
+local function ApplyNoClip()
+	local char = LocalPlayer.Character
+	if not char then return end
+	for _, part in ipairs(char:GetChildren()) do
+		if part:IsA("BasePart") and part.CanCollide then
+			part.CanCollide = false
+		end
+	end
+end
+
+TrackConn(LocalPlayer.CharacterAdded:Connect(function(newChar)
+	if not IsSessionActive() then return end
+	Character = newChar
+	Humanoid = newChar:WaitForChild("Humanoid", 10)
+	RootPart = newChar:WaitForChild("HumanoidRootPart", 10)
+	CurrentTarget = nil
+	CancelTween()
+end))
+
+local function TweenToPosition(targetPos, customHeight)
+	if not IsSessionActive() or not State.Running then return false end
+	if not RootPart or not RootPart.Parent or not Humanoid or Humanoid.Health <= 0 then return false end
+	if typeof(targetPos) ~= "Vector3" then return false end
+
+	local yOffset = (customHeight ~= nil) and customHeight or State.AttackHeight
+	local goalPos = Vector3.new(targetPos.X, targetPos.Y + yOffset, targetPos.Z)
+	local distance = (RootPart.Position - goalPos).Magnitude
+
+	ApplyNoClip()
+
+	if distance < 7 then
+		if ActiveTween then
+			pcall(function() ActiveTween:Cancel() end)
+			ActiveTween = nil
+		end
+		LastGoalPos = nil
+		ZeroVelocity()
+		RootPart.CFrame = CFrame.new(goalPos)
+		return true
+	end
+
+	local needsNewTween = (ActiveTween == nil)
+		or (ActiveTween.PlaybackState ~= Enum.PlaybackState.Playing)
+		or (LastGoalPos == nil)
+		or ((LastGoalPos - goalPos).Magnitude > 16)
+
+	if needsNewTween then
+		if ActiveTween then
+			pcall(function() ActiveTween:Cancel() end)
+			ActiveTween = nil
+		end
+
+		ZeroVelocity()
+		local speed = math.max(tonumber(State.TweenSpeed) or 1800, 100)
+		local duration = math.clamp(distance / speed, 0.08, 2)
+		local info = TweenInfo.new(duration, Enum.EasingStyle.Sine, Enum.EasingDirection.Out)
+
+		LastGoalPos = goalPos
+		ActiveTween = TweenService:Create(RootPart, info, { CFrame = CFrame.new(goalPos) })
+		ActiveTween:Play()
+	end
+
+	return true
+end
+
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+-- ⚔️ ARMAS (SOLO SWORD / MELEE, SIN FRUTA), HAKI Y V3/V4
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+local function IsFruitTool(tool)
+	if not tool or not tool:IsA("Tool") then return false end
+	if tool.ToolTip == "Blox Fruit" or tool.ToolTip == "Fruit" then return true end
+	local lowerName = string.lower(tool.Name)
+	return string.find(lowerName, "fruit", 1, true) ~= nil or string.find(lowerName, "nomi", 1, true) ~= nil
+end
+
+local function IsMeleeTool(tool)
+	if not tool or not tool:IsA("Tool") or IsFruitTool(tool) then return false end
+	if tool.ToolTip == "Melee" then return true end
+	local lowerName = string.lower(tool.Name)
+	local keywords = {
+		"combat", "dark leg", "death step", "electro", "electric claw",
+		"fishman karate", "sharkman karate", "dragon breath", "dragon talon",
+		"superhuman", "godhuman", "sanguine art"
+	}
+	for _, kw in ipairs(keywords) do
+		if string.find(lowerName, kw, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function FindToolByMode(mode)
+	local char = LocalPlayer.Character
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+
+	local function checkContainer(container)
+		if not container then return nil end
+		for _, item in ipairs(container:GetChildren()) do
+			if item:IsA("Tool") and not IsFruitTool(item) then
+				if mode == "Sword" and item.ToolTip == "Sword" then
+					return item
+				elseif mode == "Melee" and IsMeleeTool(item) then
+					return item
+				end
+			end
+		end
+		return nil
+	end
+
+	return checkContainer(char) or checkContainer(backpack)
+end
+
+local function EquipSpecificTool(toolName)
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not char or not hum then return nil end
+
+	local equipped = char:FindFirstChild(toolName)
+	if equipped and equipped:IsA("Tool") and not IsFruitTool(equipped) then
+		return equipped
+	end
+
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	local found = backpack and backpack:FindFirstChild(toolName)
+	if found and found:IsA("Tool") and not IsFruitTool(found) then
+		pcall(function() hum:EquipTool(found) end)
+		return char:FindFirstChild(toolName) or found
+	end
+	return nil
+end
+
+local function EquipConfiguredWeapon()
+	if not State.Running then return nil end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not char or not hum then return nil end
+
+	local tool = FindToolByMode(State.WeaponMode)
+	if tool and tool.Parent ~= char then
+		pcall(function() hum:EquipTool(tool) end)
+	end
+	return char:FindFirstChildOfClass("Tool") or tool
+end
+
+local function EnsureBusoHaki()
+	local char = LocalPlayer.Character
+	if not char or not State.Running then return end
+	if not char:FindFirstChild("HasBuso") then
+		pcall(function() CommF:InvokeServer("Buso") end)
+	end
+end
+
+local function PressKey(keyCode, holdTime)
+	pcall(function()
+		VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+		task.wait(holdTime or 0.05)
+		VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+	end)
+end
+
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+-- 🎯 DETECCIÓN Y COMBATE EN ÁREA (TERMINA EL OBJETIVO FIJO)
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+local function GetEntityRoot(model)
+	if not model then return nil end
+	return model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head") or model.PrimaryPart
+end
+
+local function IsTargetAlive(model)
+	if not model or not model.Parent or not model:IsDescendantOf(Workspace) then
+		return false
+	end
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	local root = GetEntityRoot(model)
+	return hum ~= nil and hum.Health > 0 and root ~= nil
+end
+
+local function FindTyrantBoss()
+	local sources = {}
+	if EnemiesFolder then table.insert(sources, EnemiesFolder) end
+	table.insert(sources, ReplicatedStorage)
+
+	for _, src in ipairs(sources) do
+		for _, obj in ipairs(src:GetChildren()) do
+			if obj:IsA("Model") and string.lower(obj.Name) == "tyrant of the skies" then
+				local root = GetEntityRoot(obj)
+				if root then
+					if obj:IsDescendantOf(Workspace) then
+						if IsTargetAlive(obj) then return obj end
+					else
+						return obj
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function GetClosestTyrantMob()
+	if not RootPart or not RootPart.Parent then return nil end
+	local myPos = RootPart.Position
+	local closestMob = nil
+	local closestDist = math.huge
+
+	for _, obj in ipairs(EnemiesFolder:GetChildren()) do
+		if obj:IsA("Model")
+			and obj ~= Character
+			and obj.Name ~= "Blank Buddy"
+			and obj.Name ~= "Sombra"
+			and obj.Name ~= "Shadow"
+			and TyrantList[obj.Name] == true
+			and not (BadTargets[obj] and BadTargets[obj] > os.clock())
+			and IsTargetAlive(obj) then
+
+			local root = GetEntityRoot(obj)
+			if root then
+				local dist = (root.Position - myPos).Magnitude
+				if dist < closestDist then
+					closestDist = dist
+					closestMob = obj
+				end
+			end
+		end
+	end
+	return closestMob
+end
+
+local function AttackEnemyArea(primaryEnemy)
+	if not IsTargetAlive(primaryEnemy) then return end
+	local primaryAnchor = primaryEnemy:FindFirstChild("Head") or GetEntityRoot(primaryEnemy)
+	if not primaryAnchor then return end
+
+	local char = LocalPlayer.Character
+	local equipped = EquipConfiguredWeapon()
+	if equipped and equipped:IsA("Tool") and not IsFruitTool(equipped) then
+		pcall(function() equipped:Activate() end)
+	end
+
+	local hitTargets = {}
+	local added = {}
+
+	local function AddHit(model)
+		if added[model] or not IsTargetAlive(model) then return end
+		local part = model:FindFirstChild("Head") or GetEntityRoot(model)
+		if part then
+			added[model] = true
+			table.insert(hitTargets, { model, part })
+		end
+	end
+
+	-- Mantiene el objetivo principal como foco hasta eliminarlo
+	AddHit(primaryEnemy)
+
+	local originPos = primaryAnchor.Position -- el grupo se mide desde el objetivo, no desde mi altura
+	for _, npc in ipairs(EnemiesFolder:GetChildren()) do
+		if npc:IsA("Model")
+			and npc ~= char
+			and npc.Name ~= "Blank Buddy"
+			and npc.Name ~= "Sombra"
+			and npc.Name ~= "Shadow"
+			and IsTargetAlive(npc) then
+
+			local npcRoot = GetEntityRoot(npc)
+			if npcRoot and (npcRoot.Position - originPos).Magnitude <= State.MultiHitRadius then
+				AddHit(npc)
+			end
+		end
+	end
+
+	if #hitTargets > 0 and RegisterAttack and RegisterHit then
+		pcall(function()
+			for _ = 1, 2 do
+				RegisterAttack:FireServer(0)
+				RegisterHit:FireServer(primaryAnchor, hitTargets)
+			end
+		end)
+	end
+end
+
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+-- 🌳 OJOS E INVOCACIÓN SECUENCIAL EN EAGLE BOSS ARENA
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+local function CountTyrantEyes()
+	local islandModel = MapFolder:FindFirstChild("TikiOutpost") and MapFolder.TikiOutpost:FindFirstChild("IslandModel")
+	if not islandModel then return 0 end
+
+	local chunkE = islandModel:FindFirstChild("IslandChunks") and islandModel.IslandChunks:FindFirstChild("E")
+	local eyes = {
+		islandModel:FindFirstChild("Eye1"),
+		islandModel:FindFirstChild("Eye2"),
+		chunkE and chunkE:FindFirstChild("Eye3"),
+		chunkE and chunkE:FindFirstChild("Eye4"),
+	}
+
+	local activeCount = 0
+	for _, eye in ipairs(eyes) do
+		if eye and eye.Transparency == 0 then
+			activeCount += 1
+		end
+	end
+	return activeCount
+end
+
+local function GetArenaTreeTargets()
+	local arena = MapFolder:FindFirstChild("TikiOutpost")
+		and MapFolder.TikiOutpost:FindFirstChild("IslandModel")
+		and MapFolder.TikiOutpost.IslandModel:FindFirstChild("IslandChunks")
+		and MapFolder.TikiOutpost.IslandModel.IslandChunks:FindFirstChild("D")
+		and MapFolder.TikiOutpost.IslandModel.IslandChunks.D:FindFirstChild("EagleBossArena")
+
+	local targets = {}
+	if not arena then return targets end
+
+	for _, child in ipairs(arena:GetChildren()) do
+		if child.Name == "Tree" and child:IsA("Model") and child:FindFirstChild("Group") then
+			local groupChildren = child.Group:GetChildren()
+			for _, part in ipairs(groupChildren) do
+				if part:IsA("BasePart") then
+					table.insert(targets, part)
+					break
+				end
+			end
+		end
+	end
+	return targets
+end
+
+local function AimAtXZ(pos)
+	if not RootPart or not RootPart.Parent or not pos then return end
+	local lookAtPos = Vector3.new(pos.X, RootPart.Position.Y, pos.Z)
+	if (lookAtPos - RootPart.Position).Magnitude > 0.05 then
+		RootPart.CFrame = CFrame.lookAt(RootPart.Position, lookAtPos)
+	end
+end
+
+local function FindFruitTool()
+	local char = LocalPlayer.Character
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	for _, container in ipairs({ char, backpack }) do
+		if container then
+			for _, item in ipairs(container:GetChildren()) do
+				if item:IsA("Tool") and IsFruitTool(item) then
+					return item
+				end
+			end
+		end
+	end
+	return nil
+end
+
+-- Equipa la herramienta y lanza solo las teclas elegidas
+local function CastSkillSet(tool, keys, pos)
+	if not tool or not tool.Parent then return end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum then return end
+	if tool.Parent ~= char then
+		pcall(function() hum:EquipTool(tool) end)
+		task.wait(0.06)
+	end
+	AimAtXZ(pos)
+	for _, k in ipairs(SKILL_ORDER) do
+		if keys[k] then
+			PressKey(Enum.KeyCode[k], 0.04)
+		end
+	end
+end
+
+local function TriggerTreeActions(pos)
+	if State.SpamSkillsEagleArena then
+		local guitar = EquipSpecificTool("Skull Guitar")
+		if guitar then
+			AimAtXZ(pos)
+			if guitar:FindFirstChild("RemoteEvent") then
+				pcall(function() guitar.RemoteEvent:FireServer("TAP", pos) end)
+			end
+			PressKey(Enum.KeyCode.Z, 0.04)
+			PressKey(Enum.KeyCode.X, 0.04)
+		end
+
+		local weapon = EquipConfiguredWeapon()
+		if weapon then
+			AimAtXZ(pos)
+			PressKey(Enum.KeyCode.Z, 0.04)
+			PressKey(Enum.KeyCode.X, 0.04)
+		end
+	end
+
+	if State.ShootGunTyrant then
+		local gunName = State.SelectGunTyrant or "Skull Guitar"
+		local gun = EquipSpecificTool(gunName) or EquipSpecificTool("Skull Guitar")
+		if not gun then
+			pcall(function() CommF:InvokeServer("LoadItem", gunName) end)
+			task.wait(0.08)
+			gun = EquipSpecificTool(gunName) or EquipSpecificTool("Skull Guitar")
+		end
+
+		if gun then
+			gun.Enabled = true
+			gun:SetAttribute("IsReloading_Client", false)
+			gun:SetAttribute("LocalShotsLeft", 100)
+			if gun:FindFirstChild("RemoteEvent") then
+				pcall(function() gun.RemoteEvent:FireServer("TAP", pos) end)
+			else
+				local reShoot = NetFolder:FindFirstChild("RE/ShootGunEvent")
+				if reShoot and Character then
+					pcall(function()
+						reShoot:FireServer(pos, { RootPart or Character.PrimaryPart })
+					end)
+				end
+			end
+		end
+	end
+
+	if State.UseMelee then
+		CastSkillSet(FindToolByMode("Melee"), State.MeleeKeys, pos)
+	end
+	if State.UseFruit then
+		CastSkillSet(FindFruitTool(), State.FruitKeys, pos)
+	end
+
+	EquipConfiguredWeapon()
+end
+
+local function StepEagleArenaTrees()
+	local treeParts = GetArenaTreeTargets()
+	if #treeParts == 0 then return end
+
+	if TreeCursor > #treeParts then
+		TreeCursor = 1
+	end
+
+	local targetPart = treeParts[TreeCursor]
+	if not targetPart or not targetPart.Parent then
+		TreeCursor += 1
+		return
+	end
+
+	local pos = targetPart.Position
+	TweenToPosition(pos, State.TreeAttackHeight)
+
+	if LocalPlayer:DistanceFromCharacter(pos) <= State.TreeRange then
+		TriggerTreeActions(pos)
+		TreeCursor += 1
+		if TreeCursor > #treeParts then
+			TreeCursor = 1
+		end
+		task.wait(0.12)
+	end
+end
+
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+-- 🔄 CICLO PRINCIPAL Y BUCLES AUXILIARES (V3 / V4)
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+local function RunAutoTyrantLoop()
+	LoopGen += 1
+	local gen = LoopGen
+	while IsSessionActive() and State.Running and gen == LoopGen do
+		LoopTick = os.clock()
+		EnsureBusoHaki()
+
+		-- Prioridad 1: Matar al Tirano si está disponible
+		local boss = FindTyrantBoss()
+		if boss then
+			if CurrentTarget ~= boss then
+				CurrentTarget = boss
+				CancelTween()
+			end
+			local bossRoot = GetEntityRoot(boss)
+			if bossRoot then
+				TweenToPosition(bossRoot.Position, State.AttackHeight)
+			end
+			if boss:IsDescendantOf(Workspace) then
+				AttackEnemyArea(boss)
+			end
+			task.wait(0.08)
+
+		-- Prioridad 2: Si ya están los 4 ojos, invocar recorriendo árboles/jarrones
+		elseif CountTyrantEyes() >= 4 then
+			CurrentTarget = nil
+			StepEagleArenaTrees()
+			task.wait(0.08)
+
+		-- Prioridad 3: Si faltan ojos, farmear mobs para invocar o ir al punto de espera
+		else
+			TreeCursor = 1
+			if not IsTargetAlive(CurrentTarget) or not TyrantList[CurrentTarget.Name] then
+				CurrentTarget = nil
+				local nextMob = GetClosestTyrantMob()
+				if nextMob then
+					CurrentTarget = nextMob
+					CancelTween()
+				end
+			end
+
+			if CurrentTarget and IsTargetAlive(CurrentTarget) then
+				local mobRoot = GetEntityRoot(CurrentTarget)
+				if mobRoot then
+					TweenToPosition(mobRoot.Position, State.AttackHeight)
+				end
+				AttackEnemyArea(CurrentTarget)
+				task.wait(0.08)
+			else
+				CurrentTarget = nil
+				TweenToPosition(State.WaitPosition, 0)
+				task.wait(0.2)
+			end
+		end
+	end
+
+	if gen == LoopGen then
+		CurrentTarget = nil
+		CancelTween()
+	end
+end
+
+-- ANTI-ATASCO: revisa cada 2 s que el farmeo siga avanzando
+task.spawn(function()
+	local anchor, lastMove, stage, lastSig = nil, os.clock(), 0, nil
+	while IsSessionActive() do
+		task.wait(2)
+		local now = os.clock()
+		if not State.Running then
+			anchor, lastMove, stage = nil, now, 0
+			continue
+		end
+		-- 1) el bucle principal murio por un error: se reinicia
+		if now - LoopTick > 6 then
+			warn("[Auto Tyrano] Bucle detenido: reiniciando")
+			LoopTick = now
+			task.spawn(RunAutoTyrantLoop)
+			continue
+		end
+		if not RootPart or not RootPart.Parent or not Humanoid or Humanoid.Health <= 0 then
+			lastMove = now
+			continue
+		end
+		local pos = RootPart.Position
+		-- firma de progreso: cursor de arboles y vida del objetivo
+		local sig = tostring(TreeCursor)
+		if CurrentTarget and CurrentTarget.Parent then
+			local h = CurrentTarget:FindFirstChildOfClass("Humanoid")
+			if h then sig = sig .. ":" .. math.floor(h.Health) end
+		end
+		-- esperar en el punto de espera sin nada que hacer NO es un atasco
+		local waitingLegit = (pos - State.WaitPosition).Magnitude < 25 and not CurrentTarget
+			and not GetClosestTyrantMob() and not FindTyrantBoss() and CountTyrantEyes() < 4
+		if not anchor or (pos - anchor).Magnitude > 6 or sig ~= lastSig or waitingLegit then
+			anchor, lastMove, stage, lastSig = pos, now, 0, sig
+		else
+			local idle = now - lastMove
+			if stage == 0 and idle >= 20 then
+				stage = 1
+				warn("[Auto Tyrano] Atascado 20s: reinicio el objetivo")
+				if CurrentTarget then BadTargets[CurrentTarget] = os.clock() + 30 end
+				CurrentTarget = nil
+				TreeCursor = 1
+				CancelTween()
+				EquipConfiguredWeapon()
+			elseif stage == 1 and idle >= 40 then
+				stage = 2
+				warn("[Auto Tyrano] Sigue atascado: voy al punto de espera")
+				CancelTween()
+				pcall(function() RootPart.CFrame = CFrame.new(State.WaitPosition + Vector3.new(0, 5, 0)) end)
+			elseif stage == 2 and idle >= 70 then
+				stage = 3
+				warn("[Auto Tyrano] Reinicio el bucle completo")
+				task.spawn(RunAutoTyrantLoop)
+			elseif stage == 3 and idle >= 100 then
+				lastMove, stage = now, 0
+			end
+		end
+	end
+end)
+
+task.spawn(function()
+	while IsSessionActive() do
+		task.wait(0.8)
+		if not IsSessionActive() then break end
+		if State.Running and State.AutoV3 then
+			PressKey(Enum.KeyCode.T, 0.05)
+		end
+	end
+end)
+
+task.spawn(function()
+	while IsSessionActive() do
+		task.wait(0.5)
+		if not IsSessionActive() then break end
+		if State.Running and State.AutoV4 then
+			PressKey(Enum.KeyCode.Y, 0.05)
+		end
+	end
+end)
+
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+-- ⚡ FPS BOOST (MISMA OPTIMIZACION DEL AUTO LEVI)
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+local Lighting = game:GetService("Lighting")
+local fpsBoost = true
+local fpsConns = {}
+local fpsHooked = false
+local fpsQ, fpsHead, fpsTail, fpsBusy = {}, 1, 0, false
+local fpsQueued = setmetatable({}, { __mode = "k" })
+
+local FX_CLASSES = {
+	ParticleEmitter = true, Trail = true, Beam = true, Highlight = true, Decal = true, Texture = true,
+	Sparkles = true, Fire = true, Smoke = true, PointLight = true, SpotLight = true, SurfaceLight = true,
+	Explosion = true, BlurEffect = true, BloomEffect = true, SunRaysEffect = true, DepthOfFieldEffect = true,
+	Atmosphere = true,
+}
+
+local function OptimizeObject(obj)
+	if obj:IsA("BlurEffect") or obj:IsA("BloomEffect") or obj:IsA("SunRaysEffect") or obj:IsA("DepthOfFieldEffect") then
+		obj.Enabled = false
+	elseif obj:IsA("Atmosphere") then
+		obj.Density, obj.Glare, obj.Haze = 0, 0, 0
+	elseif obj:IsA("ParticleEmitter") then
+		if not (obj.Parent and (obj.Parent.Name == "ElectricFire" or obj.Parent.Name == "RelicFire")) then
+			obj.Enabled = false
+			obj.Lifetime = NumberRange.new(0)
+		end
+	elseif obj:IsA("Trail") then
+		if not (obj.Parent and obj.Parent.Name == "RelicFire") then
+			obj.Enabled = false
+			obj.Lifetime = NumberRange.new(0)
+		end
+	elseif obj:IsA("Sparkles") or obj:IsA("Beam") or obj:IsA("Highlight") then
+		obj.Enabled = false
+	elseif obj:IsA("Decal") or obj:IsA("Texture") then
+		obj.Transparency = 1
+	elseif obj:IsA("Fire") or obj:IsA("Smoke") or obj:IsA("PointLight") or obj:IsA("SpotLight") or obj:IsA("SurfaceLight") then
+		obj.Enabled = false
+	elseif obj:IsA("Explosion") then
+		obj.Enabled = false
+		obj.BlastPressure, obj.BlastRadius = 1, 1
+	elseif obj:IsA("BasePart") then
+		obj.Reflectance = 0
+		obj.CastShadow = false
+		obj.Material = Enum.Material.SmoothPlastic
+		if obj:IsA("MeshPart") then
+			pcall(function() obj.TextureID = "rbxassetid://10385902758728956" end)
+		end
+	end
+end
+
+-- cola con tiempo limitado por frame, para optimizar lo que carga despues (salas nuevas)
+local function QueueFPS(obj)
+	if not fpsBoost or fpsQueued[obj] or not (FX_CLASSES[obj.ClassName] or obj:IsA("BasePart")) then return end
+	fpsQueued[obj] = true
+	fpsTail += 1
+	fpsQ[fpsTail] = obj
+	if fpsBusy then return end
+	fpsBusy = true
+	task.spawn(function()
+		while fpsHead <= fpsTail and IsSessionActive() do
+			local t = os.clock()
+			while fpsHead <= fpsTail and os.clock() - t < 0.004 do
+				local o = fpsQ[fpsHead]
+				fpsQ[fpsHead] = nil
+				fpsHead += 1
+				fpsQueued[o] = nil
+				if o.Parent then pcall(OptimizeObject, o) end
+			end
+			task.wait()
+		end
+		fpsQ, fpsHead, fpsTail, fpsBusy = {}, 1, 0, false
+	end)
+end
+
+local function StopFPSHooks()
+	for _, c in ipairs(fpsConns) do pcall(function() c:Disconnect() end) end
+	fpsConns, fpsHooked = {}, false
+end
+
+local function ApplyFPSBoost()
+	pcall(function() setfflag("RemoteEventSingleInvocationSizeLimit", "1500") end)
+	pcall(function() settings().Rendering.QualityLevel = "Level01" end)
+	pcall(function()
+		local terrain = Workspace.Terrain
+		terrain.WaterWaveSize, terrain.WaterWaveSpeed, terrain.WaterReflectance, terrain.WaterTransparency = 0, 0, 0, 0
+		pcall(function() terrain.Decoration = false end)
+	end)
+	pcall(function()
+		Lighting.GlobalShadows = false
+		pcall(function() Lighting.ShadowSoftness = 0 end)
+		pcall(function() Lighting.EnvironmentDiffuseScale = 0 end)
+		pcall(function() Lighting.EnvironmentSpecularScale = 0 end)
+		pcall(function() Lighting.FogEnd = 9000000000 end)
+		pcall(function() Lighting.Brightness = 0 end)
+	end)
+	if not fpsHooked then
+		fpsHooked = true
+		for _, svc in ipairs({ Workspace, Lighting, ReplicatedStorage }) do
+			table.insert(fpsConns, svc.DescendantAdded:Connect(QueueFPS))
+		end
+	end
+	task.spawn(function()
+		local t = os.clock()
+		for _, container in ipairs({ Lighting, Workspace, ReplicatedStorage }) do
+			for _, item in ipairs(container:GetDescendants()) do
+				if not fpsBoost or not IsSessionActive() then return end
+				pcall(OptimizeObject, item)
+				if os.clock() - t >= 0.0042 then task.wait(); t = os.clock() end
+			end
+		end
+		pcall(function()
+			local optimizer = LocalPlayer.PlayerScripts:FindFirstChild("OptimizerClientActor")
+			if optimizer and optimizer.SendMessage then optimizer:SendMessage("Optimize", true) end
+		end)
+	end)
+end
+
+ApplyFPSBoost()
+
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+-- 📊 REGISTRO DE SESION Y WEBHOOK (TIRANOS Y FRAGMENTOS)
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+local HttpService = game:GetService("HttpService")
+local Stats = { Kills = 0, Spawns = 0, FragGained = 0, StartAt = os.time() }
+local lastFrag = nil
+
+local function GetFragments()
+	local ok, v = pcall(function() return LocalPlayer.Data.Fragments.Value end)
+	return ok and tonumber(v) or nil
+end
+
+local function FormatNumber(n)
+	local str = tostring(math.floor(n))
+	return (str:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", ""))
+end
+
+local function FormatTime(sec)
+	return string.format("%dh %02dm %02ds", sec // 3600, (sec % 3600) // 60, sec % 60)
+end
+
+local WebhookQueue = {}
+local httpRequest = (typeof(syn) == "table" and syn.request) or http_request or request
+	or (typeof(http) == "table" and http.request) or nil
+
+local function SendWebhook(title, description, color, extraFields)
+	if not State.WebhookUrl or State.WebhookUrl == "" then return end
+	table.insert(WebhookQueue, { title = title, description = description, color = color, extra = extraFields })
+end
+
+task.spawn(function()
+	while IsSessionActive() do
+		task.wait(1.5)
+		local item = table.remove(WebhookQueue, 1)
+		if item and httpRequest then
+			pcall(function()
+				-- fragmentos de la cuenta en tiempo real (al momento de enviar)
+				local liveFrag = GetFragments() or lastFrag
+				local fields = {}
+				for _, f in ipairs(item.extra or {}) do fields[#fields + 1] = f end
+				fields[#fields + 1] = { name = "☠️ Tiranos matados (sesión)", value = tostring(Stats.Kills), inline = true }
+				fields[#fields + 1] = { name = "💎 Fragmentos farmeados (sesión)", value = FormatNumber(Stats.FragGained), inline = true }
+				fields[#fields + 1] = { name = "💰 Fragmentos de la cuenta (ahora)", value = liveFrag and FormatNumber(liveFrag) or "?", inline = true }
+				fields[#fields + 1] = { name = "⏱️ Tiempo de sesión", value = FormatTime(os.time() - Stats.StartAt), inline = true }
+				httpRequest({
+					Url = State.WebhookUrl,
+					Method = "POST",
+					Headers = { ["Content-Type"] = "application/json" },
+					Body = HttpService:JSONEncode({
+						username = "Auto Tyrano",
+						embeds = { {
+							title = item.title,
+							description = item.description,
+							color = item.color,
+							fields = fields,
+							footer = { text = "Cuenta: " .. LocalPlayer.Name },
+						} },
+					}),
+				})
+			end)
+		end
+	end
+end)
+
+-- Fragmentos ganados: suma solo las subidas (si gastas, no resta)
+task.spawn(function()
+	while IsSessionActive() do
+		local now = GetFragments()
+		if now then
+			if lastFrag and now > lastFrag then
+				Stats.FragGained += now - lastFrag
+			end
+			lastFrag = now
+		end
+		task.wait(1)
+	end
+end)
+
+-- Conteo de Tiranos muertos (solo para el contador, no manda aviso)
+task.spawn(function()
+	local tracked, lastHP, lastMax = nil, nil, nil
+	while IsSessionActive() do
+		task.wait(0.25)
+		local boss = nil
+		for _, obj in ipairs(EnemiesFolder:GetChildren()) do
+			if obj:IsA("Model") and string.lower(obj.Name) == "tyrant of the skies" and IsTargetAlive(obj) then
+				boss = obj
+				break
+			end
+		end
+		if boss then
+			local hum = boss:FindFirstChildOfClass("Humanoid")
+			if hum then lastHP, lastMax = hum.Health, hum.MaxHealth end
+			tracked = boss
+		elseif tracked then
+			local meAlive = Humanoid and Humanoid.Health > 0 and RootPart and RootPart.Parent
+			local hum = tracked.Parent and tracked:FindFirstChildOfClass("Humanoid")
+			local killed = (hum and hum.Health <= 0)
+				or (meAlive and not tracked.Parent and lastHP and lastMax and lastMax > 0 and lastHP <= lastMax * 0.15)
+			if killed then Stats.Kills += 1 end
+			tracked, lastHP, lastMax = nil, nil, nil
+		end
+	end
+end)
+
+-- Webhook: aviso al iniciar y un reporte de fragmentos cada 20 minutos
+local REPORT_EVERY = 20 * 60
+task.spawn(function()
+	SendWebhook("✅ Sesión iniciada", "Auto Tyrano en marcha. Te reporto los fragmentos cada 20 minutos.", 5763719)
+	local fragMark, killMark = 0, 0
+	while IsSessionActive() do
+		for _ = 1, REPORT_EVERY do
+			if not IsSessionActive() then return end
+			task.wait(1)
+		end
+		local gained, kills = Stats.FragGained - fragMark, Stats.Kills - killMark
+		fragMark, killMark = Stats.FragGained, Stats.Kills
+		SendWebhook("📊 Reporte de 20 minutos", "Resumen de los últimos 20 minutos.", 3447003, {
+			{ name = "💎 Fragmentos (últimos 20 min)", value = "+" .. FormatNumber(math.max(0, gained)), inline = true },
+			{ name = "☠️ Tiranos (últimos 20 min)", value = tostring(kills), inline = true },
+		})
+	end
+end)
+
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+-- 🎨 INTERFAZ GRÁFICA (GUI AUTO DUNGEON -> AUTO TYRANO)
+-- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+local UI = Instance.new("ScreenGui")
+UI.Name = "AutoTyranoUI"
+UI.ResetOnSpawn = false
+UI.Parent = TargetGui
+
+local bgDark = Color3.fromRGB(20, 20, 20)
+local bgLight = Color3.fromRGB(35, 35, 35)
+local accentColor = Color3.fromRGB(255, 170, 0)
+local redOff = Color3.fromRGB(200, 50, 50)
+local greenOn = Color3.fromRGB(50, 200, 50)
+local textWhite = Color3.fromRGB(240, 240, 240)
+
+local FULL_H = 520
+local MainFrame = Instance.new("Frame")
+MainFrame.Size = UDim2.new(0, 300, 0, FULL_H)
+MainFrame.Position = UDim2.new(0.5, -150, 0.5, -FULL_H / 2)
+MainFrame.BackgroundColor3 = bgDark
+MainFrame.BorderSizePixel = 0
+MainFrame.Active = true
+MainFrame.Parent = UI
+
+Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 8)
+
+local TitleBar = Instance.new("Frame")
+TitleBar.Size = UDim2.new(1, 0, 0, 40)
+TitleBar.BackgroundColor3 = bgLight
+TitleBar.BorderSizePixel = 0
+TitleBar.Parent = MainFrame
+
+Instance.new("UICorner", TitleBar).CornerRadius = UDim.new(0, 8)
+
+local TitleFix = Instance.new("Frame")
+TitleFix.Size = UDim2.new(1, 0, 0, 10)
+TitleFix.Position = UDim2.new(0, 0, 1, -10)
+TitleFix.BackgroundColor3 = bgLight
+TitleFix.BorderSizePixel = 0
+TitleFix.Parent = TitleBar
+
+local TitleText = Instance.new("TextLabel")
+TitleText.Size = UDim2.new(1, -90, 1, 0)
+TitleText.Position = UDim2.new(0, 15, 0, 0)
+TitleText.BackgroundTransparency = 1
+TitleText.Text = "👑 Auto Tyrano"
+TitleText.TextColor3 = accentColor
+TitleText.TextXAlignment = Enum.TextXAlignment.Left
+TitleText.Font = Enum.Font.GothamBold
+TitleText.TextSize = 16
+TitleText.Parent = TitleBar
+
+local MinimizeBtn = Instance.new("TextButton")
+MinimizeBtn.Size = UDim2.new(0, 40, 1, 0)
+MinimizeBtn.Position = UDim2.new(1, -80, 0, 0)
+MinimizeBtn.BackgroundTransparency = 1
+MinimizeBtn.Text = "-"
+MinimizeBtn.TextColor3 = textWhite
+MinimizeBtn.Font = Enum.Font.GothamBold
+MinimizeBtn.TextSize = 20
+MinimizeBtn.Parent = TitleBar
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 40, 1, 0)
+CloseBtn.Position = UDim2.new(1, -40, 0, 0)
+CloseBtn.BackgroundTransparency = 1
+CloseBtn.Text = "X"
+CloseBtn.TextColor3 = redOff
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 16
+CloseBtn.Parent = TitleBar
+
+local Content = Instance.new("ScrollingFrame")
+Content.BorderSizePixel = 0
+Content.ScrollBarThickness = 4
+Content.CanvasSize = UDim2.new(0, 0, 0, 0)
+Content.AutomaticCanvasSize = Enum.AutomaticSize.Y
+Content.Size = UDim2.new(1, 0, 1, -40)
+Content.Position = UDim2.new(0, 0, 0, 40)
+Content.BackgroundTransparency = 1
+Content.Parent = MainFrame
+
+local UIListLayout = Instance.new("UIListLayout")
+UIListLayout.Padding = UDim.new(0, 10)
+UIListLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+UIListLayout.SortOrder = Enum.SortOrder.LayoutOrder
+UIListLayout.Parent = Content
+
+local Padding = Instance.new("UIPadding")
+Padding.PaddingTop = UDim.new(0, 15)
+Padding.Parent = Content
+
+local function CreateButton(text, color)
+	local btn = Instance.new("TextButton")
+	btn.Size = UDim2.new(0.9, 0, 0, 35)
+	btn.BackgroundColor3 = color
+	btn.Text = text
+	btn.TextColor3 = textWhite
+	btn.Font = Enum.Font.GothamSemibold
+	btn.TextSize = 14
+	btn.AutoButtonColor = false
+	Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+	btn.Parent = Content
+	return btn
+end
+
+local btnAutoTyrant = CreateButton("⚡ Iniciar Auto Tyrano: OFF", redOff)
+TrackConn(btnAutoTyrant.MouseButton1Click:Connect(function()
+	if not IsSessionActive() then return end
+	State.Running = not State.Running
+	if State.Running then
+		btnAutoTyrant.Text = "⚡ Iniciar Auto Tyrano: ON"
+		btnAutoTyrant.BackgroundColor3 = greenOn
+		CurrentTarget = nil
+		TreeCursor = 1
+		CancelTween()
+		EquipConfiguredWeapon()
+		task.spawn(RunAutoTyrantLoop)
+	else
+		btnAutoTyrant.Text = "⚡ Iniciar Auto Tyrano: OFF"
+		btnAutoTyrant.BackgroundColor3 = redOff
+		CurrentTarget = nil
+		CancelTween()
+	end
+end))
+
+local weaponOptions = { "Sword", "Melee" }
+local weaponIndex = 1
+local btnWeapon = CreateButton("⚔️ Arma: " .. State.WeaponMode, bgLight)
+TrackConn(btnWeapon.MouseButton1Click:Connect(function()
+	if not IsSessionActive() then return end
+	weaponIndex = (weaponIndex % #weaponOptions) + 1
+	State.WeaponMode = weaponOptions[weaponIndex]
+	btnWeapon.Text = "⚔️ Arma: " .. State.WeaponMode
+	EquipConfiguredWeapon()
+end))
+
+local SpeedFrame = Instance.new("Frame")
+SpeedFrame.Size = UDim2.new(0.9, 0, 0, 35)
+SpeedFrame.BackgroundTransparency = 1
+SpeedFrame.Parent = Content
+
+local btnSpeedMinus = Instance.new("TextButton")
+btnSpeedMinus.Size = UDim2.new(0, 35, 1, 0)
+btnSpeedMinus.BackgroundColor3 = bgLight
+btnSpeedMinus.Text = "-"
+btnSpeedMinus.TextColor3 = textWhite
+btnSpeedMinus.Font = Enum.Font.GothamBold
+btnSpeedMinus.TextSize = 18
+btnSpeedMinus.Parent = SpeedFrame
+Instance.new("UICorner", btnSpeedMinus).CornerRadius = UDim.new(0, 6)
+
+local SpeedDisplay = Instance.new("TextLabel")
+SpeedDisplay.Size = UDim2.new(1, -80, 1, 0)
+SpeedDisplay.Position = UDim2.new(0, 40, 0, 0)
+SpeedDisplay.BackgroundColor3 = bgLight
+SpeedDisplay.Text = "🚀 Speed Tween: " .. State.TweenSpeed
+SpeedDisplay.TextColor3 = textWhite
+SpeedDisplay.Font = Enum.Font.GothamSemibold
+SpeedDisplay.TextSize = 14
+SpeedDisplay.Parent = SpeedFrame
+Instance.new("UICorner", SpeedDisplay).CornerRadius = UDim.new(0, 6)
+
+local btnSpeedPlus = Instance.new("TextButton")
+btnSpeedPlus.Size = UDim2.new(0, 35, 1, 0)
+btnSpeedPlus.Position = UDim2.new(1, -35, 0, 0)
+btnSpeedPlus.BackgroundColor3 = bgLight
+btnSpeedPlus.Text = "+"
+btnSpeedPlus.TextColor3 = textWhite
+btnSpeedPlus.Font = Enum.Font.GothamBold
+btnSpeedPlus.TextSize = 18
+btnSpeedPlus.Parent = SpeedFrame
+Instance.new("UICorner", btnSpeedPlus).CornerRadius = UDim.new(0, 6)
+
+TrackConn(btnSpeedMinus.MouseButton1Click:Connect(function()
+	if State.TweenSpeed > 100 then
+		State.TweenSpeed = math.max(100, State.TweenSpeed - 50)
+	end
+	SpeedDisplay.Text = "🚀 Speed Tween: " .. State.TweenSpeed
+end))
+
+TrackConn(btnSpeedPlus.MouseButton1Click:Connect(function()
+	if State.TweenSpeed < 5000 then
+		State.TweenSpeed = math.min(5000, State.TweenSpeed + 50)
+	end
+	SpeedDisplay.Text = "🚀 Speed Tween: " .. State.TweenSpeed
+end))
+
+local HeightFrame = Instance.new("Frame")
+HeightFrame.Size = UDim2.new(0.9, 0, 0, 35)
+HeightFrame.BackgroundTransparency = 1
+HeightFrame.Parent = Content
+
+local btnMinus = Instance.new("TextButton")
+btnMinus.Size = UDim2.new(0, 35, 1, 0)
+btnMinus.BackgroundColor3 = bgLight
+btnMinus.Text = "-"
+btnMinus.TextColor3 = textWhite
+btnMinus.Font = Enum.Font.GothamBold
+btnMinus.TextSize = 18
+btnMinus.Parent = HeightFrame
+Instance.new("UICorner", btnMinus).CornerRadius = UDim.new(0, 6)
+
+local HeightDisplay = Instance.new("TextLabel")
+HeightDisplay.Size = UDim2.new(1, -80, 1, 0)
+HeightDisplay.Position = UDim2.new(0, 40, 0, 0)
+HeightDisplay.BackgroundColor3 = bgLight
+HeightDisplay.Text = "🚁 Altura: " .. State.AttackHeight
+HeightDisplay.TextColor3 = textWhite
+HeightDisplay.Font = Enum.Font.GothamSemibold
+HeightDisplay.TextSize = 14
+HeightDisplay.Parent = HeightFrame
+Instance.new("UICorner", HeightDisplay).CornerRadius = UDim.new(0, 6)
+
+local btnPlus = Instance.new("TextButton")
+btnPlus.Size = UDim2.new(0, 35, 1, 0)
+btnPlus.Position = UDim2.new(1, -35, 0, 0)
+btnPlus.BackgroundColor3 = bgLight
+btnPlus.Text = "+"
+btnPlus.TextColor3 = textWhite
+btnPlus.Font = Enum.Font.GothamBold
+btnPlus.TextSize = 18
+btnPlus.Parent = HeightFrame
+Instance.new("UICorner", btnPlus).CornerRadius = UDim.new(0, 6)
+
+TrackConn(btnMinus.MouseButton1Click:Connect(function()
+	if State.AttackHeight > 10 then
+		State.AttackHeight = math.max(10, State.AttackHeight - 5)
+	end
+	HeightDisplay.Text = "🚁 Altura: " .. State.AttackHeight
+end))
+
+TrackConn(btnPlus.MouseButton1Click:Connect(function()
+	if State.AttackHeight < 100 then
+		State.AttackHeight = math.min(100, State.AttackHeight + 5)
+	end
+	HeightDisplay.Text = "🚁 Altura: " .. State.AttackHeight
+end))
+
+local btnAutoV3 = CreateButton("🧬 Auto Activar V3: OFF", redOff)
+TrackConn(btnAutoV3.MouseButton1Click:Connect(function()
+	State.AutoV3 = not State.AutoV3
+	btnAutoV3.Text = State.AutoV3 and "🧬 Auto Activar V3: ON" or "🧬 Auto Activar V3: OFF"
+	btnAutoV3.BackgroundColor3 = State.AutoV3 and greenOn or redOff
+end))
+
+local btnAutoV4 = CreateButton("🔥 Auto Activar V4: OFF", redOff)
+TrackConn(btnAutoV4.MouseButton1Click:Connect(function()
+	State.AutoV4 = not State.AutoV4
+	btnAutoV4.Text = State.AutoV4 and "🔥 Auto Activar V4: ON" or "🔥 Auto Activar V4: OFF"
+	btnAutoV4.BackgroundColor3 = State.AutoV4 and greenOn or redOff
+end))
+
+local btnFPS = CreateButton("⚡ FPS Boost: " .. (fpsBoost and "ON" or "OFF"), fpsBoost and greenOn or redOff)
+TrackConn(btnFPS.MouseButton1Click:Connect(function()
+	fpsBoost = not fpsBoost
+	btnFPS.Text = "⚡ FPS Boost: " .. (fpsBoost and "ON" or "OFF")
+	btnFPS.BackgroundColor3 = fpsBoost and greenOn or redOff
+	if fpsBoost then ApplyFPSBoost() end
+end))
+
+local StatsLabel = Instance.new("TextLabel")
+StatsLabel.Size = UDim2.new(0.9, 0, 0, 35)
+StatsLabel.BackgroundColor3 = bgLight
+StatsLabel.TextColor3 = accentColor
+StatsLabel.Font = Enum.Font.GothamSemibold
+StatsLabel.TextSize = 13
+StatsLabel.Text = "☠️ Tiranos: 0  |  💎 Fragmentos: +0"
+StatsLabel.Parent = Content
+Instance.new("UICorner", StatsLabel).CornerRadius = UDim.new(0, 6)
+task.spawn(function()
+	while IsSessionActive() do
+		StatsLabel.Text = "☠️ Tiranos: " .. Stats.Kills .. "  |  💎 Fragmentos: +" .. FormatNumber(Stats.FragGained)
+		task.wait(1)
+	end
+end)
+
+-- Selector de habilidades (Z X C V F) para estilo de pelea y fruta
+local function CreateSkillPicker(title, useKey, keysKey, keyList)
+	local btn = CreateButton(title .. (State[useKey] and ": ON" or ": OFF"), State[useKey] and greenOn or redOff)
+	TrackConn(btn.MouseButton1Click:Connect(function()
+		State[useKey] = not State[useKey]
+		btn.Text = title .. (State[useKey] and ": ON" or ": OFF")
+		btn.BackgroundColor3 = State[useKey] and greenOn or redOff
+	end))
+
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(0.9, 0, 0, 30)
+	row.BackgroundTransparency = 1
+	row.Parent = Content
+	local layout = Instance.new("UIListLayout")
+	layout.FillDirection = Enum.FillDirection.Horizontal
+	layout.Padding = UDim.new(0, 6)
+	layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	layout.Parent = row
+
+	for _, k in ipairs(keyList) do
+		local kb = Instance.new("TextButton")
+		kb.Size = UDim2.new(1 / #keyList, -6, 1, 0)
+		kb.Text = k
+		kb.Font = Enum.Font.GothamBold
+		kb.TextSize = 14
+		kb.AutoButtonColor = false
+		Instance.new("UICorner", kb).CornerRadius = UDim.new(0, 6)
+		kb.Parent = row
+		local function paint()
+			local on = State[keysKey][k]
+			kb.BackgroundColor3 = on and accentColor or bgLight
+			kb.TextColor3 = on and bgDark or textWhite
+		end
+		paint()
+		TrackConn(kb.MouseButton1Click:Connect(function()
+			State[keysKey][k] = not State[keysKey][k]
+			paint()
+		end))
+	end
+end
+
+CreateSkillPicker("🥋 Estilo de pelea", "UseMelee", "MeleeKeys", { "Z", "X", "C" })
+CreateSkillPicker("🍎 Fruta", "UseFruit", "FruitKeys", SKILL_ORDER)
+
+-- Boton X: apaga todo y borra la interfaz, como si no se hubiera ejecutado
+TrackConn(CloseBtn.MouseButton1Click:Connect(function()
+	State.Running = false
+	State.AutoV3 = false
+	State.AutoV4 = false
+	CurrentTarget = nil
+	CancelTween()
+	StopFPSHooks()
+	env.AutoTyranoSession = (tonumber(env.AutoTyranoSession) or 0) + 1
+	for _, conn in ipairs(env.AutoTyranoConnections or {}) do
+		pcall(function() if conn and conn.Connected then conn:Disconnect() end end)
+	end
+	env.AutoTyranoConnections = {}
+	pcall(function() UI:Destroy() end)
+end))
+
+local isMinimized = false
+TrackConn(MinimizeBtn.MouseButton1Click:Connect(function()
+	isMinimized = not isMinimized
+	Content.Visible = not isMinimized
+	MinimizeBtn.Text = isMinimized and "+" or "-"
+	MainFrame.Size = isMinimized and UDim2.new(0, 300, 0, 40) or UDim2.new(0, 300, 0, FULL_H)
+end))
+
+local dragging, dragInput, dragStart, startPos
+local function updateDrag(input)
+	local delta = input.Position - dragStart
+	MainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+end
+
+TrackConn(TitleBar.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = MainFrame.Position
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then dragging = false end
+		end)
+	end
+end))
+
+TrackConn(TitleBar.InputChanged:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+		dragInput = input
+	end
+end))
+
+TrackConn(UserInputService.InputChanged:Connect(function(input)
+	if input == dragInput and dragging then
+		updateDrag(input)
+	end
+end))
+
+-- Vigilante de sesión para apagar y destruir al reejecutar
+task.spawn(function()
+	while true do
+		if not IsSessionActive() then
+			State.Running = false
+			CancelTween()
+			StopFPSHooks()
+			pcall(function() UI:Destroy() end)
+			break
+		end
+		task.wait(0.25)
+	end
+end)
